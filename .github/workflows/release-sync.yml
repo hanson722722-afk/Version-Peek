@@ -1,0 +1,93 @@
+name: Auto Publish to WinGet, Scoop & Chocolatey
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  publish-all:
+    runs-on: windows-latest
+    steps:
+      - name: Extract Version & Asset Info
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.release.tag_name }}"
+          $ver = $tag -replace '^v', ''
+          $url = "https://github.com/hanson722722-afk/Version-Peek/releases/download/$tag/Version-Peek.exe"
+          $tmp = "$env:TEMP\Version-Peek.exe"
+          Invoke-WebRequest -Uri $url -OutFile $tmp
+          $sha = (Get-FileHash $tmp -Algorithm SHA256).Hash
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "url=$url" >> $env:GITHUB_OUTPUT
+          echo "sha256=$sha" >> $env:GITHUB_OUTPUT
+          echo "sha256_lower=$($sha.ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: 1. Submit Update to Microsoft WinGet
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: hanson722722-afk.Version-Peek
+          version: ${{ steps.meta.outputs.version }}
+          installers-regex: '\.exe$'
+          token: ${{ secrets.GH_PAT }}
+
+      - name: 2. Update Personal Scoop Bucket (scoop-tool-library)
+        shell: pwsh
+        run: |
+          git clone https://${{ secrets.GH_PAT }}@github.com/hanson722722-afk/scoop-tool-library.git bucket-repo
+          cd bucket-repo
+          $json = Get-Content "version-peek.json" -Raw | ConvertFrom-Json
+          $json.version = "${{ steps.meta.outputs.version }}"
+          $json.url = "${{ steps.meta.outputs.url }}"
+          $json.hash = "${{ steps.meta.outputs.sha256_lower }}"
+          $json | ConvertTo-Json -Depth 4 | Set-Content "version-peek.json" -Encoding UTF8
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add version-peek.json
+          git commit -m "version-peek: Update to ${{ steps.meta.outputs.version }}"
+          git push
+
+      - name: 3. Pack & Push to Chocolatey
+        shell: pwsh
+        run: |
+          mkdir choco-pkg\tools -Force
+          $ver = "${{ steps.meta.outputs.version }}"
+          $url = "${{ steps.meta.outputs.url }}"
+          $sha = "${{ steps.meta.outputs.sha256 }}"
+          $ns = "http://" + "schemas.microsoft." + "com/packaging/2015/06/nuspec.xsd"
+          $repoUrl = "https://github.com/hanson722722-afk/Version-Peek"
+
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <package xmlns="$ns">
+            <metadata>
+              <id>version-peek</id>
+              <version>$ver</version>
+              <packageSourceUrl>$repoUrl</packageSourceUrl>
+              <owners>Chiikawa</owners>
+              <title>Version Peek</title>
+              <authors>hanson722722-afk</authors>
+              <projectUrl>$repoUrl</projectUrl>
+              <requireLicenseAcceptance>false</requireLicenseAcceptance>
+              <summary>A lightweight Windows utility to inspect executable (.exe) version metadata.</summary>
+              <description>Version Peek is a lightweight, portable Windows tool built to quickly inspect file and product version metadata of executable (.exe) files.</description>
+            </metadata>
+            <files><file src="tools\**" target="tools" /></files>
+          </package>
+          "@ | Set-Content "choco-pkg\version-peek.nuspec" -Encoding UTF8
+
+          @"
+          $ErrorActionPreference = 'Stop'
+          $toolsDir = "$(Split-Path -parent $MyInvocation.MyCommand.Definition)"
+          $exePath  = Join-Path $toolsDir 'Version-Peek.exe'
+          Get-ChocolateyWebFile -PackageName 'version-peek' -FileFullPath $exePath -Url '$url' -Checksum '$sha' -ChecksumType 'sha256'
+          Install-ChocolateyShortcut -ShortcutFilePath (Join-Path ([Environment]::GetFolderPath('Programs')) 'Version Peek.lnk') -TargetPath $exePath
+          "@ | Set-Content "choco-pkg\tools\chocolateyinstall.ps1" -Encoding UTF8
+
+          @"
+          $ErrorActionPreference = 'Stop'
+          Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'Version Peek.lnk') -Force -ErrorAction SilentlyContinue
+          "@ | Set-Content "choco-pkg\tools\chocolateyuninstall.ps1" -Encoding UTF8
+
+          choco pack choco-pkg\version-peek.nuspec --outputdirectory choco-pkg
+          choco push "choco-pkg\version-peek.$ver.nupkg" --source="https://push.chocolatey.org/" --api-key="${{ secrets.CHOCO_API_KEY }}"
